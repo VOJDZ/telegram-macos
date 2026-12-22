@@ -1,0 +1,42 @@
+name: SwiftMath check
+on:
+  push:
+    branches: [claude/mac-check-swiftmath]
+permissions:
+  contents: read
+jobs:
+  swiftmath:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Toolchain
+        run: |
+          sw_vers; xcodebuild -version; swift --version
+          git worktree add -q --detach "$RUNNER_TEMP/base" HEAD~2
+          test -f "$RUNNER_TEMP/base/packages/SwiftMath/Sources/SwiftMath/MathRender/Tokenization/MTLineFitter.swift"
+          test ! -f packages/SwiftMath/Sources/SwiftMath/MathRender/Tokenization/MTLineFitter.swift
+      - name: Package tests
+        run: swift test --package-path packages/SwiftMath
+      - name: Render before and after
+        run: |
+          side() {
+            root="$GITHUB_WORKSPACE"; test $1 = base && root="$RUNNER_TEMP/base"
+            cp -R mac-check "$RUNNER_TEMP/check-$1"; cd "$RUNNER_TEMP/check-$1"
+            export SWIFTMATH="$root/packages/SwiftMath"
+            swift build -c release > build.log 2>&1 || { tail -40 build.log; return 1; }
+            code=0; "$(swift build -c release --show-bin-path)/render" corpus.txt > "$RUNNER_TEMP/$1.txt" || code=$?
+            echo "RESULT $1 exit=$code lines=$(wc -l < "$RUNNER_TEMP/$1.txt") drawn=$(grep -vc ' nil$' "$RUNNER_TEMP/$1.txt") distinct=$(awk '{print $NF}' "$RUNNER_TEMP/$1.txt" | sort -u | wc -l)"
+            return $code
+          }
+          (side base) & a=$!; (side new) & b=$!
+          wait $a; wait $b
+          echo "RESULT formulas=$(wc -l < mac-check/corpus.txt) differing lines=$(diff "$RUNNER_TEMP/base.txt" "$RUNNER_TEMP/new.txt" | grep -c '^>' || true)"
+          cmp "$RUNNER_TEMP/base.txt" "$RUNNER_TEMP/new.txt" && echo "RESULT identical"
