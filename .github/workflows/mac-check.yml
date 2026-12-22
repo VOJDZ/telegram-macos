@@ -1,0 +1,77 @@
+name: Mac check
+on:
+  push:
+    branches: [claude/mac-check]
+permissions:
+  contents: read
+jobs:
+  strings:
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: sw_vers; xcodebuild -version; swift --version
+      - name: Keep the original source
+        run: |
+          curl -sSfL "https://raw.githubusercontent.com/TelegramMessenger/telegram-macos/2539ad86820e8121fabfcb5ce1aa6d5070217e00/packages/Strings/Sources/Strings/NumberFormatting.swift" -o "$RUNNER_TEMP/Old.swift"
+          grep -q prettyFormatter "$RUNNER_TEMP/Old.swift"
+      - name: Package tests with the fix
+        run: swift test --package-path packages/Strings
+      - name: HEAD request, before and after
+        run: |
+          cd "$RUNNER_TEMP"
+          cat > server.py <<'E'
+          import http.server
+          class H(http.server.BaseHTTPRequestHandler):
+              protocol_version = "HTTP/1.1"
+              def do_HEAD(self):
+                  self.send_response(200)
+                  self.send_header("Content-Length", self.path[1:])
+                  self.send_header("Connection", "close")
+                  self.end_headers()
+          http.server.HTTPServer(("127.0.0.1", 8977), H).serve_forever()
+          E
+          cat > helpers.swift <<'E'
+          import Foundation
+          extension String {
+              func prefix(_ by: Int) -> String { String(self[..<index(startIndex, offsetBy: by)]) }
+              var nsstring: NSString { self as NSString }
+              var length: Int { nsstring.length }
+          }
+          E
+          cat > main.swift <<'E'
+          import Foundation
+          var request = URLRequest(url: URL(string: "http://127.0.0.1:8977/" + CommandLine.arguments[1])!)
+          request.httpMethod = "HEAD"
+          let done = DispatchSemaphore(value: 0)
+          var size: Int64?
+          URLSession.shared.dataTask(with: request) { _, response, error in
+              if let error { print("error", error) }
+              if let http = response as? HTTPURLResponse, let length = http.value(forHTTPHeaderField: "Content-Length"), let value = Int64(length) { size = value }
+              done.signal()
+          }.resume()
+          done.wait()
+          print("Content-Length", size.map(String.init) ?? "nil")
+          fflush(stdout)
+          print("prettyNumber", size?.prettyNumber ?? "nil")
+          E
+          xcrun swiftc -swift-version 5 Old.swift helpers.swift main.swift -o before
+          xcrun swiftc -swift-version 5 "$GITHUB_WORKSPACE/packages/Strings/Sources/Strings/NumberFormatting.swift" helpers.swift main.swift -o after
+          python3 -I server.py 2>/dev/null & server=$!
+          sleep 2
+          for build in before after; do for n in 999999999999999 1000000000000000 9223372036854775807; do
+            code=0; ./$build $n > out.txt 2>&1 || code=$?
+            echo "RESULT $build $n exit=$code $(grep -E '^(Content-Length|prettyNumber|error)|Fatal error' out.txt | tr '\n' ' ')"
+          done; done
+          kill $server
+      - name: Package tests without the fix must fail
+        run: |
+          cp "$RUNNER_TEMP/Old.swift" packages/Strings/Sources/Strings/NumberFormatting.swift
+          code=0; swift test --package-path packages/Strings --filter StringsTests > "$RUNNER_TEMP/old.log" 2>&1 || code=$?
+          grep -E "Test Case|Fatal error|error:|signal" "$RUNNER_TEMP/old.log" | tail -12
+          echo "RESULT tests without the fix exit=$code"
+          test $code -ne 0
+          grep -q "Index out of range" "$RUNNER_TEMP/old.log"
